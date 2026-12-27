@@ -52,7 +52,7 @@ Defaults are set in `_lib.sh`; override per-run via env or
 | Variable | Default | Purpose |
 |---|---|---|
 | `TARGET` | (required) | Root domain in scope |
-| `SCOPE_FILE` | unset | Path to ReconForge scope JSON; if unset, scope check is logged-only |
+| `SCOPE_FILE` | unset | Path to ReconForge scope JSON. Required by `ensure_scope`: if unset, scoped phases fail closed (exit 3) rather than run unscoped |
 | `RECONFORGE_OUTPUT_DIR` | `~/Documents/ResearchVault/03-Research/Recon` | Run root |
 | `DATESTAMP` | `YYYY-MM-DD-HHMM` | Per-run dir name (override for reruns) |
 | `THREADS` | `10` | Tool-wide thread cap |

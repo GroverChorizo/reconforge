@@ -86,6 +86,10 @@ class DispatchContext:
     threads: int = 10
     cancel_event: Optional[threading.Event] = None
     mode: str = "passive_recon"
+    # Program scope (scopes/*.json shape). Required for any active
+    # (target-touching) tool: dispatch re-checks every target host against it
+    # and fails closed when it is absent. ``None`` is safe for passive tools.
+    program: Optional[Dict[str, Any]] = None
 
 
 # ── helpers ───────────────────────────────────────────────────────
@@ -244,13 +248,17 @@ def _run_httpx(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResult:
     ).fetchall()
     if not rows:
         return ToolResult(spec.name, True, "no hosts to probe", items=[])
+    hosts = _hosts_in_scope([r[0] for r in rows], ctx.program)
+    if not hosts:
+        return ToolResult(spec.name, True, "no in-scope hosts to probe", items=[])
     inp = os.path.join(workdir, "httpx_input.txt")
     out = os.path.join(workdir, "httpx_output.jsonl")
     with open(inp, "w", encoding="utf-8") as f:
-        f.write("\n".join(r[0] for r in rows) + "\n")
+        f.write("\n".join(hosts) + "\n")
     cmd = build_cmd(spec.cmd_template, {
         "$INPUT_FILE$": inp, "$OUTPUT$": out, "$THREADS$": str(ctx.threads),
     })
+    cmd += _header_args(ctx.program)
     rc, _, stderr = run_proc(cmd, timeout=spec.timeout, cancel_event=ctx.cancel_event)
     sig: Dict[str, Any] = signals_mod.empty_bundle()
     live = 0
@@ -303,13 +311,17 @@ def _run_nuclei(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResult:
     ).fetchall()
     if not rows:
         return ToolResult(spec.name, True, "no live hosts to scan", items=[])
+    hosts = _hosts_in_scope([r[0] for r in rows], ctx.program)
+    if not hosts:
+        return ToolResult(spec.name, True, "no in-scope hosts to scan", items=[])
     inp = os.path.join(workdir, "nuclei_input.txt")
     out = os.path.join(workdir, "nuclei_output.jsonl")
     with open(inp, "w", encoding="utf-8") as f:
-        f.write("\n".join(r[0] for r in rows) + "\n")
+        f.write("\n".join(hosts) + "\n")
     cmd = build_cmd(spec.cmd_template, {
         "$INPUT_FILE$": inp, "$OUTPUT$": out, "$THREADS$": str(ctx.threads),
     })
+    cmd += _header_args(ctx.program)
     rc, _, stderr = run_proc(cmd, timeout=spec.timeout, cancel_event=ctx.cancel_event)
     sig: Dict[str, Any] = signals_mod.empty_bundle()
     findings = 0
@@ -340,13 +352,15 @@ def _run_gowitness(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResu
     ).fetchall()
     if not rows:
         return ToolResult(spec.name, True, "no live hosts to screenshot", items=[])
+    hosts = _hosts_in_scope([r[0] for r in rows], ctx.program)
+    if not hosts:
+        return ToolResult(spec.name, True, "no in-scope hosts to screenshot", items=[])
     inp = os.path.join(workdir, "gowitness_urls.txt")
     out_dir = os.path.join(workdir, "screenshots")
     os.makedirs(out_dir, exist_ok=True)
     with open(inp, "w", encoding="utf-8") as f:
-        for r in rows:
-            scheme = "https"
-            f.write(f"{scheme}://{r[0]}\n")
+        for h in hosts:
+            f.write(f"https://{h}\n")
     cmd = build_cmd(spec.cmd_template, {
         "$INPUT_FILE$": inp, "$OUTPUT$": out_dir, "$THREADS$": str(ctx.threads),
     })
@@ -1033,10 +1047,86 @@ def claude_tool_specs(only: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     return out
 
 
+# ── scope + identity gate (Phase 1 safety) ────────────────────────
+# Active safety classes send traffic to the target host and therefore must be
+# re-checked against program scope on every dispatch. Passive/disabled tools
+# query third-party sources (CT logs, archives, resolvers) and are exempt.
+_ACTIVE_CLASSES: frozenset[str] = frozenset({"low_active", "mod_active", "intrusive"})
+
+
+def _primary_target(args: Dict[str, Any], ctx: DispatchContext) -> str:
+    """The single host an active tool will touch, from its args or the job root."""
+    return str(args.get("target") or args.get("url")
+               or args.get("domain") or ctx.domain or "").strip()
+
+
+def scope_refusal(spec: ToolSpec, args: Dict[str, Any],
+                  ctx: DispatchContext) -> Optional[ToolResult]:
+    """Return a refusing ToolResult if an active tool must not run; else None.
+
+    Fail-closed: an active tool with no program scope loaded is refused. For
+    a loaded scope, the target host is validated through ``scope_guard.check``
+    (out-of-scope entries win over in-scope wildcards, per doctrine). Passive
+    and disabled tools are never gated here — they do not reach the target.
+    """
+    if spec.safety_class not in _ACTIVE_CLASSES:
+        return None
+    program = ctx.program
+    if not program or not program.get("in_scope"):
+        return ToolResult(
+            spec.name, False,
+            f"scope refused: no program scope loaded for active tool {spec.name}",
+            error="scope_unloaded")
+    host = _primary_target(args, ctx)
+    if not host:
+        return None
+    import scope_guard
+    verdict = scope_guard.check(host, program)
+    if not verdict.get("allowed"):
+        return ToolResult(
+            spec.name, False,
+            f"scope refused: {host} ({verdict.get('reason')})",
+            error="out_of_scope")
+    return None
+
+
+def _hosts_in_scope(hosts: List[str], program: Optional[Dict[str, Any]]) -> List[str]:
+    """Keep only hosts allowed by ``program`` scope. No program → keep none
+    (fail closed); discovered out-of-scope hosts are dropped before probing."""
+    if not program:
+        return []
+    import scope_guard
+    return [h for h in hosts if scope_guard.check(h, program).get("allowed")]
+
+
+def _header_args(program: Optional[Dict[str, Any]]) -> List[str]:
+    """Program identity headers as ``["-H", "Key: Value", ...]`` argv fragments,
+    appended at run time to a tool's command. Empty when no program/handle set.
+
+    Mirrors ``main._opsec_flags``: headers are injected only for tools whose
+    ``-H`` flag syntax is verified (httpx, nuclei). Other target-touching tools
+    (katana and the adaptive set) need their own flag confirmed against the
+    installed binary's ``-h`` before headers are threaded through them."""
+    if not program:
+        return []
+    import scope_guard
+    headers = scope_guard.platform_headers(
+        (program.get("platform") or ""), program.get("platform_handle", ""))
+    out: List[str] = []
+    for k, v in headers.items():
+        out += ["-H", f"{k}: {v}"]
+    return out
+
+
 def dispatch(name: str, args: Dict[str, Any], ctx: DispatchContext) -> ToolResult:
-    """Execute a tool by registry name. Scope is enforced upstream by
-    ``scope_guard.check``; mode/tactic gates are advisory only (see
-    ``core.opsec`` for the policy change rationale)."""
+    """Execute a tool by registry name.
+
+    Before any active (target-touching) tool runs, its target host is
+    re-checked against ``ctx.program`` by :func:`scope_refusal` — including
+    hosts discovered mid-run, which the one-shot pipeline-level ScopeGuard
+    never sees. The gate fails closed: an active tool with no program scope
+    loaded is refused. Passive tools (DB/API/CT sources, no target traffic)
+    are exempt. Mode/tactic gates remain advisory only (see ``core.opsec``)."""
     spec = REGISTRY.get(name)
     if spec is None:
         return ToolResult(name, False, f"unknown tool: {name}", error="not in registry")
@@ -1044,6 +1134,9 @@ def dispatch(name: str, args: Dict[str, Any], ctx: DispatchContext) -> ToolResul
     if handler is None:
         return ToolResult(spec.name, False, f"no handler for {spec.handler}",
                           error="missing handler")
+    refusal = scope_refusal(spec, args, ctx)
+    if refusal is not None:
+        return refusal
     try:
         return handler(spec, args, ctx)
     except Exception as e:  # pragma: no cover — defense in depth

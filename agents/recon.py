@@ -104,6 +104,7 @@ class ReconAgent(BaseAgent):
             workdir=self.workdir or _default_workdir(ctx.job_id, domain),
             db=ctx.db, cancel_event=self.cancel_event,
             mode=(ctx.inputs or {}).get("mode", "passive_recon"),
+            program=ctx.program,
         )
 
         steps = 0
@@ -182,6 +183,7 @@ class ReconAgent(BaseAgent):
             workdir=self.workdir or _default_workdir(ctx.job_id, domain),
             db=ctx.db, cancel_event=self.cancel_event,
             mode=(ctx.inputs or {}).get("mode", "passive_recon"),
+            program=ctx.program,
         )
         bundle: Dict[str, Any] = signals_mod.empty_bundle()
         tools_used: List[str] = []

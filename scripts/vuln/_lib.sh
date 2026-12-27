@@ -28,9 +28,11 @@ require_target() {
 
 ensure_scope() {
     local target="${1:-$TARGET}"
+    # Fail closed: vuln-class playbooks are active by definition — no scope file
+    # means no run. (Matches scripts/recon/_lib.sh.)
     if [ -z "$SCOPE_FILE" ] || [ ! -f "$SCOPE_FILE" ]; then
-        log WARN "no SCOPE_FILE — proceeding under operator's manual scope verification"
-        return 0
+        log ERR "no SCOPE_FILE set (or file missing) — refusing to touch $target"
+        exit 3
     fi
     if python3 -c "import scope_guard" 2>/dev/null; then
         if python3 -c "

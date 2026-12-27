@@ -19,8 +19,9 @@
 #   RATE_LIMIT_RPS         default 50
 #   WORDLIST_DIR           default /usr/share/seclists
 #   RESOLVERS_FILE         default ~/wordlists/resolvers.txt
-#   SCOPE_FILE             optional path to a JSON scope file; if absent the
-#                          scope check is logged-only and never refuses
+#   SCOPE_FILE             path to a JSON scope file. REQUIRED for any phase
+#                          that calls ensure_scope: if absent, ensure_scope
+#                          fails closed (exit 3) rather than running unscoped.
 
 set -o pipefail
 
@@ -50,10 +51,13 @@ require_target() {
 
 ensure_scope() {
     local target="${1:-$TARGET}"
+    # Fail closed: no scope file means no active phases. A missing or unreadable
+    # SCOPE_FILE is a hard refusal (exit 3), not a warning — an unscoped active
+    # run is exactly what loses a program. Set SCOPE_FILE to a scopes/*.json.
     if [ -z "$SCOPE_FILE" ] || [ ! -f "$SCOPE_FILE" ]; then
-        log WARN "no SCOPE_FILE set — running without programmatic scope check"
-        log WARN "you are responsible for verifying $target is in scope"
-        return 0
+        log ERR "no SCOPE_FILE set (or file missing) — refusing to touch $target"
+        log ERR "point SCOPE_FILE at a scope JSON; active phases will not run unscoped"
+        exit 3
     fi
     # Prefer the Python scope_guard (matches in-app behavior). Fall back to
     # hacker-scoper if scope_guard.py is not importable from PWD.
