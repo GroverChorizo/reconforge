@@ -25,6 +25,8 @@
 
 set -o pipefail
 
+RECONFORGE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
 : "${RECONFORGE_OUTPUT_DIR:=$HOME/Documents/ResearchVault/03-Research/Recon}"
 : "${THREADS:=10}"
 : "${RATE_LIMIT_RPS:=50}"
@@ -32,6 +34,17 @@ set -o pipefail
 : "${RESOLVERS_FILE:=$HOME/wordlists/resolvers.txt}"
 : "${DATESTAMP:=$(date +%Y-%m-%d-%H%M)}"
 : "${SCOPE_FILE:=}"
+
+# Locate Python interpreter for scope_guard.py (Linux python3 or fallback python).
+_rf_python() {
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python3"
+    elif command -v python >/dev/null 2>&1; then
+        echo "python"
+    else
+        echo ""
+    fi
+}
 
 # ── logging ──────────────────────────────────────────────────────
 log() {
@@ -59,25 +72,18 @@ ensure_scope() {
         log ERR "point SCOPE_FILE at a scope JSON; active phases will not run unscoped"
         exit 3
     fi
-    # Prefer the Python scope_guard (matches in-app behavior). Fall back to
-    # hacker-scoper if scope_guard.py is not importable from PWD.
-    if python3 -c "import scope_guard" 2>/dev/null; then
-        local result
-        result=$(python3 -c "
-import json, sys, scope_guard
-prog = json.load(open(sys.argv[1]))
-r = scope_guard.check(sys.argv[2], prog)
-print(json.dumps(r))
-" "$SCOPE_FILE" "$target" 2>/dev/null) || {
-            log ERR "scope_guard invocation failed; refusing"
-            exit 3
-        }
-        if echo "$result" | grep -q '"allowed": *true'; then
+    local py
+    py="$(_rf_python)"
+    if [ -n "$py" ] && [ -f "$RECONFORGE_ROOT/scope_guard.py" ]; then
+        local result rc
+        result=$("$py" "$RECONFORGE_ROOT/scope_guard.py" check "$target" --program "$SCOPE_FILE" 2>/dev/null)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
             log INFO "scope: $target IN-SCOPE"
             return 0
         else
             log ERR "scope: $target OUT-OF-SCOPE — refusing"
-            log ERR "scope_guard said: $result"
+            [ -n "$result" ] && log ERR "scope_guard said: $result"
             exit 3
         fi
     elif command -v hacker-scoper >/dev/null 2>&1; then
@@ -87,8 +93,52 @@ print(json.dumps(r))
         }
         log INFO "scope: $target IN-SCOPE (hacker-scoper)"
     else
-        log WARN "no scope checker available — proceeding without verification"
+        log ERR "no scope checker available (python3/scope_guard.py missing) — failing closed"
+        exit 3
     fi
+}
+
+# Filter a newline-delimited host/URL file through scope_guard.py. Fails closed
+# (exit 3) if SCOPE_FILE or scope_guard.py is unavailable.
+filter_scope_file() {
+    local src="$1" dst="$2"
+    if [ -z "$SCOPE_FILE" ] || [ ! -f "$SCOPE_FILE" ]; then
+        log ERR "filter_scope_file: SCOPE_FILE missing — refusing"
+        exit 3
+    fi
+    local py
+    py="$(_rf_python)"
+    if [ -z "$py" ] || [ ! -f "$RECONFORGE_ROOT/scope_guard.py" ]; then
+        log ERR "filter_scope_file: python3/scope_guard.py missing — failing closed"
+        exit 3
+    fi
+    if [ ! -f "$src" ]; then
+        : > "$dst"
+        return 0
+    fi
+    local tmp="${dst}.scope_tmp"
+    "$py" "$RECONFORGE_ROOT/scope_guard.py" filter --program "$SCOPE_FILE" < "$src" > "$tmp" || {
+        rm -f "$tmp"
+        log ERR "filter_scope_file: scope_guard filter failed — refusing"
+        exit 3
+    }
+    mv "$tmp" "$dst"
+}
+
+# Emit '-H' header args from SCOPE_FILE into a caller-provided array name.
+# Usage: local hdrs=(); program_header_args hdrs; httpx "${hdrs[@]}" ...
+program_header_args() {
+    local -n _out_arr="$1"
+    _out_arr=()
+    [ -z "$SCOPE_FILE" ] || [ ! -f "$SCOPE_FILE" ] && return 0
+    local py
+    py="$(_rf_python)"
+    [ -z "$py" ] || [ ! -f "$RECONFORGE_ROOT/scope_guard.py" ] && return 0
+    local line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [ -n "$line" ] && _out_arr+=(-H "$line")
+    done < <("$py" "$RECONFORGE_ROOT/scope_guard.py" headers --program "$SCOPE_FILE" 2>/dev/null || true)
 }
 
 # ── tool availability ────────────────────────────────────────────

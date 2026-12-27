@@ -89,10 +89,10 @@ class TestPerTargetGate:
 
     def test_in_scope_wildcard_host_passes_gate(self):
         # api.acme.com is in scope — the gate must allow it through to the
-        # handler (which then fails only because the binary is absent).
+        # handler (which then fails cleanly because the binary is absent, not
+        # with a TypeError).
         r = R.dispatch("graphw00f", {"target": "api.acme.com"}, _ctx(INTIGRITI))
-        assert r.error != "out_of_scope"
-        assert r.error != "scope_unloaded"
+        assert r.error == "missing"
 
     def test_apex_not_covered_by_wildcard_alone(self):
         prog = {"name": "x", "platform": "intigriti", "platform_handle": "g",
@@ -101,6 +101,38 @@ class TestPerTargetGate:
         r = R.dispatch("katana", {"target": "acme.com"}, _ctx(prog))
         assert r.ok is False
         assert r.error == "out_of_scope"
+
+    def test_param_precedence_bypass_blocked_adaptive(self):
+        # In-scope url alongside out-of-scope domain must be refused.
+        r = R.dispatch("katana", {"url": "api.acme.com", "domain": "careers.acme.com"},
+                       _ctx(INTIGRITI))
+        assert r.ok is False
+        assert r.error == "out_of_scope"
+
+    def test_param_precedence_bypass_blocked_active_enum(self):
+        # Active enum tools (bbot/shuffledns) read args["domain"]; supplying
+        # an in-scope target decoy must not bypass scope_refusal.
+        r = R.dispatch("bbot", {"target": "api.acme.com", "domain": "careers.acme.com"},
+                       _ctx(INTIGRITI))
+        assert r.ok is False
+        assert r.error == "out_of_scope"
+
+    def test_empty_target_refused_fail_closed(self):
+        r = R.scope_refusal(R.REGISTRY["katana"], {}, _ctx(INTIGRITI, domain=""))
+        assert r is not None
+        assert r.ok is False
+        assert r.error == "missing_target"
+
+    def test_secretfinder_is_active_and_gated(self):
+        assert R.safety_class_of("secretfinder") == "low_active"
+        r1 = R.dispatch("secretfinder", {"target": "https://careers.acme.com/app.js"},
+                        _ctx(program=None))
+        assert r1.ok is False
+        assert r1.error == "scope_unloaded"
+        r2 = R.dispatch("secretfinder", {"target": "https://careers.acme.com/app.js"},
+                        _ctx(INTIGRITI))
+        assert r2.ok is False
+        assert r2.error == "out_of_scope"
 
 
 # ── host-list filtering (DB-driven active tools) ───────────────────
@@ -184,3 +216,227 @@ class TestNucleiIntegration:
         assert "api.acme.com" in hosts
         assert "careers.acme.com" not in hosts   # explicit out-of-scope dropped
         assert "evil.org" not in hosts           # unrelated host dropped
+
+
+class TestWildcardOnlyAndRedirectHardening:
+
+    def test_wildcard_only_program_allows_db_tools_on_in_scope_subs(
+        self, migrated_db, tmp_path, monkeypatch
+    ):
+        prog = {
+            "name": "acme-wild",
+            "platform": "intigriti",
+            "platform_handle": "grover",
+            "in_scope": [{"type": "wildcard", "value": "*.acme.com"}],
+            "out_of_scope": [{"type": "domain", "value": "careers.acme.com"}],
+        }
+        for host in ("acme.com", "api.acme.com", "careers.acme.com"):
+            migrated_db.execute(
+                "INSERT INTO subdomains(domain, subdomain, http_status) VALUES(?,?,200)",
+                ("acme.com", host),
+            )
+        migrated_db.commit()
+
+        ran = []
+        monkeypatch.setattr(R, "which", lambda b: "/usr/bin/" + b)
+        monkeypatch.setattr(R, "run_proc", lambda cmd, **kw: (ran.append(cmd) or (0, "", "")))
+
+        ctx = _ctx(program=prog, domain="acme.com", tmp=str(tmp_path), db=migrated_db)
+        for tool, fname in (("httpx", "httpx_input.txt"),
+                            ("nuclei", "nuclei_input.txt"),
+                            ("gowitness", "gowitness_urls.txt")):
+            res = R.dispatch(tool, {}, ctx)
+            assert res.ok is True, f"{tool} failed on wildcard-only program: {res}"
+            content = (tmp_path / fname).read_text(encoding="utf-8")
+            assert "api.acme.com" in content
+            assert "careers.acme.com" not in content
+            # Apex must not be probed when only *.acme.com is in scope.
+            lines = [l.replace("https://", "").strip() for l in content.splitlines() if l.strip()]
+            assert "acme.com" not in lines
+
+    def test_dnsx_drops_out_of_scope_subdomains(self, migrated_db, tmp_path, monkeypatch):
+        for host in ("api.acme.com", "careers.acme.com"):
+            migrated_db.execute(
+                "INSERT INTO subdomains(domain, subdomain) VALUES(?,?)",
+                ("acme.com", host),
+            )
+        migrated_db.commit()
+        monkeypatch.setattr(R, "which", lambda b: "/usr/bin/" + b)
+        monkeypatch.setattr(R, "run_proc", lambda cmd, **kw: (0, "", ""))
+
+        ctx = _ctx(program=INTIGRITI, tmp=str(tmp_path), db=migrated_db)
+        R.dispatch("dnsx", {}, ctx)
+        hosts = (tmp_path / "dnsx_input.txt").read_text(encoding="utf-8").split()
+        assert hosts == ["api.acme.com"]
+
+    def test_httpx_drops_out_of_scope_redirect_output_before_db_write(
+        self, migrated_db, tmp_path, monkeypatch
+    ):
+        import json
+        migrated_db.execute(
+            "INSERT INTO subdomains(domain, subdomain) VALUES('acme.com', 'api.acme.com')"
+        )
+        migrated_db.commit()
+
+        def fake_run(cmd, **kw):
+            out = tmp_path / "httpx_output.jsonl"
+            out.write_text(
+                json.dumps({"url": "https://api.acme.com", "status_code": 200, "title": "API"}) + "\n"
+                + json.dumps({"url": "https://careers.acme.com/login", "status_code": 200, "title": "OOS"}) + "\n"
+                + json.dumps({"url": "https://evil.example.org/admin", "status_code": 200, "title": "Evil"}) + "\n",
+                encoding="utf-8",
+            )
+            return 0, "", ""
+
+        monkeypatch.setattr(R, "which", lambda b: "/usr/bin/" + b)
+        monkeypatch.setattr(R, "run_proc", fake_run)
+
+        ctx = _ctx(program=INTIGRITI, tmp=str(tmp_path), db=migrated_db)
+        res = R.dispatch("httpx", {}, ctx)
+        assert res.ok is True
+        rows = [r[0] for r in migrated_db.execute(
+            "SELECT subdomain FROM subdomains WHERE http_status IS NOT NULL"
+        ).fetchall()]
+        assert rows == ["api.acme.com"]
+
+    def test_adaptive_flags_headers_output_substitution_and_url_filtering(
+        self, tmp_path, monkeypatch
+    ):
+        captured = []
+        def fake_run(cmd, **kw):
+            captured.append(cmd)
+            return 0, "https://api.acme.com/ok\nhttps://careers.acme.com/oos\nhttps://evil.org/x\n", ""
+
+        monkeypatch.setattr(R, "which", lambda b: "/usr/bin/" + b)
+        monkeypatch.setattr(R, "run_proc", fake_run)
+
+        h1_prog = {
+            "name": "acme",
+            "platform": "hackerone",
+            "platform_handle": "grover",
+            "headers": {"X-Custom-BB": "token123"},
+            "in_scope": [{"type": "wildcard", "value": "*.acme.com"}],
+            "out_of_scope": [{"type": "domain", "value": "careers.acme.com"}],
+        }
+        ctx = _ctx(program=h1_prog, tmp=str(tmp_path))
+
+        # katana: $OUTPUT$ substituted + off-scope URLs stripped from items
+        r_kat = R.dispatch("katana", {"target": "https://api.acme.com"}, ctx)
+        assert r_kat.ok is True
+        assert "$OUTPUT$" not in captured[-1]
+        assert "https://api.acme.com/ok" in r_kat.items[0]
+        assert "careers.acme.com" not in r_kat.items[0]
+        assert "evil.org" not in r_kat.items[0]
+
+        # ffuf: verified -H headers appended (both custom + platform)
+        R.dispatch("ffuf", {"target": "api.acme.com"}, ctx)
+        assert "X-Custom-BB: token123" in captured[-1]
+        assert any("grover-bb-research" in tok for tok in captured[-1])
+
+        # sqlmap: --ignore-redirects added, --random-agent stripped, -A <UA> set
+        R.dispatch("sqlmap", {"target": "https://api.acme.com/item?id=1"}, ctx)
+        assert "--ignore-redirects" in captured[-1]
+        assert "--random-agent" not in captured[-1]
+        assert "-A" in captured[-1]
+
+        # wafw00f: -r (--noredirect) + -H <headers-file> written to disk
+        R.dispatch("wafw00f", {"target": "https://api.acme.com"}, ctx)
+        assert "-r" in captured[-1]
+        assert "-H" in captured[-1]
+        hfile = tmp_path / "wafw00f_headers.txt"
+        assert hfile.is_file()
+        assert "X-Custom-BB: token123" in hfile.read_text(encoding="utf-8")
+
+
+class TestScopeGuardNormalizationAndLocalLab:
+
+    def test_local_lab_scope_file_matches_itself(self):
+        import scope_guard
+        from pathlib import Path
+        lab = scope_guard.load_program(
+            Path(__file__).parent / "e2e" / "scope_local_lab.json"
+        )
+        for target in ("localhost:3000", "http://localhost:3000",
+                       "127.0.0.1:3000", "http://127.0.0.1:3000/rest/products"):
+            assert scope_guard.check(target, lab)["allowed"] is True, target
+
+    def test_out_of_scope_url_and_port_rules_block_wildcard(self):
+        import scope_guard
+        prog = {
+            "in_scope": [{"type": "wildcard", "value": "*.acme.com"}],
+            "out_of_scope": [
+                {"type": "url", "value": "https://careers.acme.com"},
+                {"type": "domain", "value": "billing.acme.com:8443"},
+            ],
+        }
+        assert scope_guard.check("careers.acme.com", prog)["allowed"] is False
+        assert scope_guard.check("https://careers.acme.com/jobs", prog)["allowed"] is False
+        assert scope_guard.check("billing.acme.com", prog)["allowed"] is False
+        assert scope_guard.check("https://billing.acme.com:8443/pay", prog)["allowed"] is False
+        assert scope_guard.check("api.acme.com", prog)["allowed"] is True
+
+    def test_attack_ssrf_blocks_cross_origin_redirect_and_sends_headers_on_local_lab(self):
+        """Live loopback test (127.0.0.1 only): proves 0 requests reach the
+        out-of-scope redirect target and program headers reach the in-scope server."""
+        import http.server
+        import threading
+        from attack import ssrf
+
+        in_log, oos_log = [], []
+
+        def _mk(log, redirect_to=None):
+            class _H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    log.append({"path": self.path, "headers": dict(self.headers)})
+                    if redirect_to:
+                        self.send_response(302)
+                        self.send_header("Location", redirect_to)
+                        self.end_headers()
+                    else:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"ok")
+
+                def log_message(self, *a):
+                    pass
+            return _H
+
+        oos_srv = http.server.HTTPServer(("127.0.0.1", 0), _mk(oos_log))
+        oos_port = oos_srv.server_address[1]
+        in_srv = http.server.HTTPServer(
+            ("127.0.0.1", 0),
+            _mk(in_log, redirect_to=f"http://127.0.0.2:{oos_port}/leaked"),
+        )
+        in_port = in_srv.server_address[1]
+
+        t1 = threading.Thread(target=oos_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=in_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            lab_prog = {
+                "name": "local-lab",
+                "platform": "intigriti",
+                "platform_handle": "grover",
+                "in_scope": [{"type": "domain", "value": "127.0.0.1"}],
+                "out_of_scope": [{"type": "domain", "value": "127.0.0.2"}],
+            }
+            ssrf.run(
+                f"http://127.0.0.1:{in_port}/redir",
+                {"interactsh_url": "oast.invalid", "candidate_params": ["url"], "program": lab_prog},
+            )
+            assert len(in_log) == 1
+            assert in_log[0]["headers"].get("X-Intigriti-Username") == "grover"
+            assert len(oos_log) == 0
+
+            # Also verify initial out-of-scope target is refused with 0 hits.
+            r_oos = ssrf.run(
+                f"http://127.0.0.2:{oos_port}/direct",
+                {"interactsh_url": "oast.invalid", "candidate_params": ["url"], "program": lab_prog},
+            )
+            assert r_oos.success is False
+            assert "scope refused" in (r_oos.error or "")
+            assert len(oos_log) == 0
+        finally:
+            in_srv.shutdown()
+            oos_srv.shutdown()

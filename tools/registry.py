@@ -206,10 +206,15 @@ def _run_dnsx(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResult:
     ).fetchall()
     if not rows:
         return ToolResult(spec.name, True, "no hosts to resolve", items=[])
+    hosts = [r[0] for r in rows]
+    if ctx.program:
+        hosts = _hosts_in_scope(hosts, ctx.program)
+        if not hosts:
+            return ToolResult(spec.name, True, "no in-scope hosts to resolve", items=[])
     inp = os.path.join(workdir, "dnsx_input.txt")
     out = os.path.join(workdir, "dnsx_output.txt")
     with open(inp, "w", encoding="utf-8") as f:
-        f.write("\n".join(r[0] for r in rows) + "\n")
+        f.write("\n".join(hosts) + "\n")
     cmd = build_cmd(spec.cmd_template, {
         "$INPUT_FILE$": inp, "$OUTPUT$": out, "$THREADS$": str(ctx.threads),
     })
@@ -263,9 +268,10 @@ def _run_httpx(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResult:
     sig: Dict[str, Any] = signals_mod.empty_bundle()
     live = 0
     if os.path.exists(out):
-        with open(out, "r", encoding="utf-8", errors="replace") as f:
-            sig = signals_mod.extract_from_httpx_jsonl(f)
-        # Update DB statuses
+        # Filter JSONL lines against program scope before extracting signals or
+        # writing back to DB, so a redirect to an out-of-scope host can never
+        # pollute subdomains or downstream adaptive signals.
+        in_scope_lines: List[str] = []
         with open(out, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
@@ -273,6 +279,9 @@ def _run_httpx(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResult:
                 except json.JSONDecodeError:
                     continue
                 url = e.get("url") or e.get("input") or ""
+                if not url or not _hosts_in_scope([url], ctx.program):
+                    continue
+                in_scope_lines.append(line)
                 host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0]
                 if not host:
                     continue
@@ -290,6 +299,8 @@ def _run_httpx(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResult:
                 )
                 live += 1
         ctx.db.commit()
+        if in_scope_lines:
+            sig = signals_mod.extract_from_httpx_jsonl(in_scope_lines)
     return ToolResult(
         tool=spec.name, ok=(rc == 0), rc=rc,
         summary=f"{live} live HTTP host(s)", items=[],
@@ -380,16 +391,31 @@ def _run_adaptive(spec: ToolSpec, args: Dict, ctx: DispatchContext) -> ToolResul
     binary = spec.cmd_template.split()[0]
     if not which(binary):
         return ToolResult(spec.name, False, f"{spec.name}: binary not found",
-                          error="missing", summary=f"{spec.name} not installed")
-    target = args.get("target") or args.get("domain") or args.get("url")
+                          error="missing")
+    target = args.get("target") or args.get("url") or args.get("domain")
     if not target:
         return ToolResult(spec.name, False, "missing target", error="no target arg")
-    cmd = build_cmd(spec.cmd_template, {"$TARGET$": target})
+    workdir = _ensure_workdir(ctx)
+    out = os.path.join(workdir, f"adaptive_{spec.name}.out")
+    cmd = build_cmd(spec.cmd_template, {
+        "$TARGET$": target,
+        "$DOMAIN$": args.get("domain") or target,
+        "$OUTPUT$": out,
+        "$THREADS$": str(ctx.threads),
+    })
+    cmd = _apply_adaptive_safety_flags(spec.name, cmd, ctx.program, workdir)
     rc, stdout, stderr = run_proc(cmd, timeout=spec.timeout, cancel_event=ctx.cancel_event)
+    # Filter any URL-bearing lines in output/stdout against program scope so
+    # crawled off-scope links cannot propagate into downstream phases.
+    if ctx.program and os.path.isfile(out):
+        _filter_output_file_in_place(out, ctx.program)
+    if ctx.program and stdout:
+        stdout = _filter_output_text(stdout, ctx.program)
     return ToolResult(
         tool=spec.name, ok=(rc == 0), rc=rc,
         summary=f"{spec.name} ran on {target}",
         items=[stdout[:4000]] if stdout else [],
+        raw_path=out if os.path.exists(out) else None,
         error=(stderr.strip() or None) if rc != 0 else None,
     )
 
@@ -940,7 +966,7 @@ REGISTRY: Dict[str, ToolSpec] = {
         description="m4ll0k regex secret hunter for JS files.",
         input_schema=_TARGET_SCHEMA, handler="adaptive", adaptive=True,
         cmd_template="SecretFinder -i $TARGET$ -o cli",
-        safety_class="passive",
+        safety_class="low_active",
     ),
     "gotator": ToolSpec(
         name="gotator", category="enum", technique="T1596",
@@ -1052,22 +1078,53 @@ def claude_tool_specs(only: Optional[List[str]] = None) -> List[Dict[str, Any]]:
 # re-checked against program scope on every dispatch. Passive/disabled tools
 # query third-party sources (CT logs, archives, resolvers) and are exempt.
 _ACTIVE_CLASSES: frozenset[str] = frozenset({"low_active", "mod_active", "intrusive"})
+# Handlers that read discovered hosts from SQLite and filter every single host
+# through _hosts_in_scope(). On wildcard-only programs (*.acme.com without apex),
+# ctx.domain is the stripped apex ("acme.com"), so these handlers must NOT be
+# rejected upfront on ctx.domain when no explicit target arg was supplied.
+_DB_HOST_LIST_HANDLERS: frozenset[str] = frozenset({"httpx", "nuclei", "gowitness"})
+_TARGET_ARG_KEYS: Tuple[str, ...] = ("target", "url", "domain")
+
+
+def _explicit_targets(args: Dict[str, Any]) -> List[str]:
+    """All non-empty target-bearing values supplied in ``args``."""
+    out: List[str] = []
+    for k in _TARGET_ARG_KEYS:
+        val = args.get(k)
+        if val is not None:
+            s = str(val).strip()
+            if s:
+                out.append(s)
+    return out
 
 
 def _primary_target(args: Dict[str, Any], ctx: DispatchContext) -> str:
     """The single host an active tool will touch, from its args or the job root."""
-    return str(args.get("target") or args.get("url")
-               or args.get("domain") or ctx.domain or "").strip()
+    explicit = _explicit_targets(args)
+    if explicit:
+        return explicit[0]
+    return str(ctx.domain or "").strip()
 
 
 def scope_refusal(spec: ToolSpec, args: Dict[str, Any],
                   ctx: DispatchContext) -> Optional[ToolResult]:
     """Return a refusing ToolResult if an active tool must not run; else None.
 
-    Fail-closed: an active tool with no program scope loaded is refused. For
-    a loaded scope, the target host is validated through ``scope_guard.check``
-    (out-of-scope entries win over in-scope wildcards, per doctrine). Passive
-    and disabled tools are never gated here — they do not reach the target.
+    Fail-closed:
+      * An active tool with no program scope loaded is refused
+        (``error="scope_unloaded"``).
+      * Every target-bearing argument present in ``args`` (``target``, ``url``,
+        ``domain``) is validated through ``scope_guard.check`` so conflicting
+        keys cannot bypass the gate.
+      * When ``args`` carries no explicit target:
+          - DB-driven host-list tools (``httpx``, ``nuclei``, ``gowitness``)
+            proceed to their handler, which filters every DB host through
+            ``_hosts_in_scope`` (so wildcard-only programs work on discovered
+            in-scope subdomains without being blocked on the un-scoped apex).
+          - All other active tools fall back to ``ctx.domain`` and refuse fail-
+            closed if ``ctx.domain`` is empty (``error="missing_target"``) or
+            out of scope (``error="out_of_scope"``).
+    Passive and disabled tools are never gated here — they do not reach the target.
     """
     if spec.safety_class not in _ACTIVE_CLASSES:
         return None
@@ -1077,10 +1134,25 @@ def scope_refusal(spec: ToolSpec, args: Dict[str, Any],
             spec.name, False,
             f"scope refused: no program scope loaded for active tool {spec.name}",
             error="scope_unloaded")
-    host = _primary_target(args, ctx)
-    if not host:
-        return None
     import scope_guard
+    explicit = _explicit_targets(args)
+    if explicit:
+        for host in explicit:
+            verdict = scope_guard.check(host, program)
+            if not verdict.get("allowed"):
+                return ToolResult(
+                    spec.name, False,
+                    f"scope refused: {host} ({verdict.get('reason')})",
+                    error="out_of_scope")
+        return None
+    if spec.handler in _DB_HOST_LIST_HANDLERS:
+        return None
+    host = str(ctx.domain or "").strip()
+    if not host:
+        return ToolResult(
+            spec.name, False,
+            f"scope refused: empty target for active tool {spec.name}",
+            error="missing_target")
     verdict = scope_guard.check(host, program)
     if not verdict.get("allowed"):
         return ToolResult(
@@ -1096,26 +1168,94 @@ def _hosts_in_scope(hosts: List[str], program: Optional[Dict[str, Any]]) -> List
     if not program:
         return []
     import scope_guard
-    return [h for h in hosts if scope_guard.check(h, program).get("allowed")]
+    return [h for h in hosts if h and scope_guard.check(h, program).get("allowed")]
 
 
 def _header_args(program: Optional[Dict[str, Any]]) -> List[str]:
-    """Program identity headers as ``["-H", "Key: Value", ...]`` argv fragments,
-    appended at run time to a tool's command. Empty when no program/handle set.
-
-    Mirrors ``main._opsec_flags``: headers are injected only for tools whose
-    ``-H`` flag syntax is verified (httpx, nuclei). Other target-touching tools
-    (katana and the adaptive set) need their own flag confirmed against the
-    installed binary's ``-h`` before headers are threaded through them."""
+    """Program identity + custom headers as ``["-H", "Key: Value", ...]`` argv
+    fragments, appended at run time to verified ``-H`` tools."""
     if not program:
         return []
     import scope_guard
-    headers = scope_guard.platform_headers(
-        (program.get("platform") or ""), program.get("platform_handle", ""))
+    headers = scope_guard.program_headers_for(program)
     out: List[str] = []
     for k, v in headers.items():
         out += ["-H", f"{k}: {v}"]
     return out
+
+
+# Tools whose `-H "Key: Value"` flag syntax is verified against `-h`.
+_DASH_H_ADAPTIVE_TOOLS: frozenset[str] = frozenset({"ffuf", "gobuster"})
+
+
+def _apply_adaptive_safety_flags(tool_name: str, cmd: List[str],
+                                 program: Optional[Dict[str, Any]],
+                                 workdir: str) -> List[str]:
+    """Append verified program header & redirect-safety flags at run time.
+
+    Every flag appended here was verified against the installed tool's ``-h``:
+      * ``ffuf`` / ``gobuster``: ``-H "Name: Value"`` (no redirects by default)
+      * ``sqlmap``: ``-H "Name: Value"``, ``-A <UA>`` (strips ``--random-agent``
+        when a program User-Agent is set), ``--ignore-redirects``
+      * ``wafw00f``: ``-r`` (do not follow 3xx redirects), ``-H <headers-file>``
+    """
+    out = list(cmd)
+    if tool_name == "wafw00f":
+        if "-r" not in out and "--noredirect" not in out:
+            out.append("-r")
+    elif tool_name == "sqlmap":
+        if "--ignore-redirects" not in out:
+            out.append("--ignore-redirects")
+
+    if not program:
+        return out
+    import scope_guard
+    headers = scope_guard.program_headers_for(program)
+    if not headers:
+        return out
+
+    if tool_name in _DASH_H_ADAPTIVE_TOOLS:
+        for k, v in headers.items():
+            out += ["-H", f"{k}: {v}"]
+    elif tool_name == "sqlmap":
+        for k, v in headers.items():
+            if k.lower() == "user-agent":
+                out = [tok for tok in out if tok != "--random-agent"]
+                out += ["-A", v]
+            else:
+                out += ["-H", f"{k}: {v}"]
+    elif tool_name == "wafw00f":
+        hpath = os.path.join(workdir, "wafw00f_headers.txt")
+        with open(hpath, "w", encoding="utf-8") as f:
+            for k, v in headers.items():
+                f.write(f"{k}: {v}\n")
+        out += ["-H", hpath]
+    return out
+
+
+def _filter_output_text(text: str, program: Dict[str, Any]) -> str:
+    """Drop URL lines pointing outside ``program`` scope; keep non-URL lines."""
+    import scope_guard
+    kept: List[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if "://" in s:
+            token = s.split()[0]
+            if not scope_guard.check(token, program).get("allowed"):
+                continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _filter_output_file_in_place(path: str, program: Dict[str, Any]) -> None:
+    try:
+        raw = open(path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return
+    filtered = _filter_output_text(raw, program)
+    if filtered != raw:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(filtered + ("\n" if filtered else ""))
 
 
 def dispatch(name: str, args: Dict[str, Any], ctx: DispatchContext) -> ToolResult:

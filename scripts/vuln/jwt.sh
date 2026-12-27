@@ -9,6 +9,7 @@
 PHASE="jwt"
 . "$(dirname "$0")/_lib.sh"
 require_target
+ensure_scope "$TARGET"
 OUTDIR=$(out_dir "$PHASE")
 
 if [ -z "${TOKEN:-}" ]; then
@@ -20,16 +21,18 @@ ENDPOINT="${ENDPOINT:-https://$TARGET/api/me}"
 # Use the in-app primitive (attack/jwt.py) for the actual probes — it
 # handles the encoding correctly and surfaces structured AttackResult.
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-export TOKEN ENDPOINT TARGET
+export TOKEN ENDPOINT TARGET SCOPE_FILE
 [ -n "${PUB_KEY:-}" ] && export PUB_KEY
 python3 - >"$OUTDIR/result.json" 2>&1 <<PY
 import json, sys, os
 sys.path.insert(0, "$REPO_ROOT")
+import scope_guard
 from attack import jwt as jwt_mod
 
 opts = {
     "token":    os.environ["TOKEN"],
     "endpoint": os.environ["ENDPOINT"],
+    "program":  scope_guard.load_program(os.environ["SCOPE_FILE"]),
 }
 pk = os.environ.get("PUB_KEY", "")
 if pk and os.path.exists(pk):

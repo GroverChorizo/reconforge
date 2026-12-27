@@ -5,6 +5,7 @@ PHASE="15-xss-targeted"
 . "$(dirname "$0")/_lib.sh"
 
 require_target
+ensure_scope "$TARGET"
 OUTDIR=$(out_dir "$PHASE")
 GF_XSS="$RECONFORGE_OUTPUT_DIR/$TARGET/$DATESTAMP/11-pattern-filter/gf-xss.txt"
 PAYLOAD_XSS="$RECONFORGE_OUTPUT_DIR/$TARGET/$DATESTAMP/12-payload-replace/xss-payloads.txt"

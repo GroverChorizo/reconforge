@@ -27,7 +27,10 @@ import urllib.request
 import urllib.error
 from typing import Any, Dict
 
-from .base import AttackResult, _result_error
+from .base import (
+    AttackResult, _result_error, check_target_scope,
+    merge_program_headers, safe_urlopen, scoped_program,
+)
 
 
 def _do_request(url: str, method: str, headers: Dict[str, str],
@@ -38,7 +41,7 @@ def _do_request(url: str, method: str, headers: Dict[str, str],
         headers = {**headers, "Content-Type": "application/json"}
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return {
                 "status": resp.status,
@@ -62,12 +65,19 @@ def run(target: str, opts: Dict[str, Any]) -> AttackResult:
     auth_b = opts.get("auth_b") or {}
     if not auth_a or not auth_b:
         return _result_error("idor", "auth_a and auth_b headers required")
+    program = opts.get("program")
+    scope_err = check_target_scope(target, program)
+    if scope_err:
+        return _result_error("idor", scope_err)
     method  = opts.get("method", "GET")
     body    = opts.get("body")
     timeout = int(opts.get("timeout_s", 15))
 
-    resp_a = _do_request(target, method, auth_a, body, timeout)
-    resp_b = _do_request(target, method, auth_b, body, timeout)
+    hdr_a = merge_program_headers(auth_a, program)
+    hdr_b = merge_program_headers(auth_b, program)
+    with scoped_program(program):
+        resp_a = _do_request(target, method, hdr_a, body, timeout)
+        resp_b = _do_request(target, method, hdr_b, body, timeout)
 
     # Differential. Same 2xx status + same byte length + same content-type
     # is the highest-confidence signal that B has the same access as A.

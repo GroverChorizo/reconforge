@@ -1468,9 +1468,24 @@ def _flush_subs_to_db(job: Job) -> int:
     db.commit()
     return added
 
+def _filter_in_scope_hosts(hosts: List[str]) -> List[str]:
+    """Filter discovered hosts/URLs against the active program scope.
+
+    Fail-closed: when no active program is configured (unless ``allow_unscoped``
+    is explicitly set), returns an empty list so active steps never probe
+    unscoped hosts.
+    """
+    prog = _active_program()
+    if prog is None:
+        if get_config("allow_unscoped", False):
+            return [h for h in hosts if h]
+        return []
+    return [h for h in hosts if h and scope_guard.check(h, prog).get("allowed")]
+
+
 def _write_sub_list(job: Job, path: str) -> int:
-    """Write current discovered subdomains to a file. Returns count."""
-    subs = sorted(job.get_subs())
+    """Write current discovered in-scope subdomains to a file. Returns count."""
+    subs = _filter_in_scope_hosts(sorted(job.get_subs()))
     if not subs:
         return 0
     with open(path, "w") as f:
@@ -1669,13 +1684,13 @@ def _program_headers() -> List[str]:
     platform = (prog.get("platform") or "").lower()
     idents = get_config("platform_identities", {}) or {}
     handle = idents.get(platform) or prog.get("platform_handle")
+    effective_prog = dict(prog)
     if handle:
-        if platform == "intigriti":
-            headers.append(f"X-Intigriti-Username: {handle}")
-        elif platform == "bugcrowd":
-            headers.append(f"X-Bugcrowd-Username: {handle}")
-        elif platform == "hackerone":
-            headers.append(f"User-Agent: {handle}-bb-research (hackerone.com/{handle})")
+        effective_prog["platform_handle"] = handle
+    for k, v in scope_guard.program_headers_for(effective_prog).items():
+        line = f"{k}: {v}"
+        if line not in headers:
+            headers.append(line)
     return headers
 
 def _opsec_rate_limit() -> int:
@@ -1777,7 +1792,11 @@ def _run_httpx(job: Job) -> None:
                     except Exception:
                         continue
                     url  = e.get("url", e.get("input", ""))
+                    if not url or not _filter_in_scope_hosts([url]):
+                        continue
                     host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0]
+                    if not host:
+                        continue
                     status = e.get("status_code", e.get("status", None))
                     title  = e.get("title", "")
                     tech   = json.dumps(e.get("tech", e.get("technologies", [])))
@@ -1804,12 +1823,14 @@ def _run_gowitness(job: Job) -> None:
     gate = _gate("gowitness")
     with gate:
         jd  = get_job_dir(job.domain)
-        # Build URL list from http-probed hosts
+        # Build URL list from http-probed hosts (scope-filtered)
         rows = db_rows(
             "SELECT subdomain, http_status FROM subdomains WHERE domain=? AND http_status IS NOT NULL",
             (job.domain,))
+        allowed_set = set(_filter_in_scope_hosts([r["subdomain"] for r in rows]))
+        rows = [r for r in rows if r["subdomain"] in allowed_set]
         if not rows:
-            job.log("[gowitness] no live hosts, skipping", "gowitness")
+            job.log("[gowitness] no in-scope live hosts, skipping", "gowitness")
             return
         inp = os.path.join(jd, "gowitness_urls.txt")
         with open(inp, "w") as f:
@@ -1856,6 +1877,8 @@ def _run_nuclei(job: Job) -> None:
         rows = db_rows(
             "SELECT subdomain,http_status FROM subdomains WHERE domain=? AND http_status IS NOT NULL",
             (job.domain,))
+        allowed_set = set(_filter_in_scope_hosts([r["subdomain"] for r in rows]))
+        rows = [r for r in rows if r["subdomain"] in allowed_set]
         if not rows:
             return
         with open(inp, "w") as f:
@@ -1909,12 +1932,20 @@ def _run_nikto(job: Job) -> None:
     rows = db_rows(
         "SELECT subdomain FROM subdomains WHERE domain=? AND http_status IS NOT NULL",
         (job.domain,))
+    allowed_set = set(_filter_in_scope_hosts([r["subdomain"] for r in rows]))
+    rows = [r for r in rows if r["subdomain"] in allowed_set]
     if not rows:
         return
 
     jd = get_job_dir(job.domain)
     nikto_dir = os.path.join(jd, "nikto")
     os.makedirs(nikto_dir, exist_ok=True)
+    # Verified via `nikto -h`: `-useragent` overrides the default UA.
+    ua_header = next(
+        (h.split(":", 1)[1].strip() for h in _program_headers()
+         if h.lower().startswith("user-agent:")),
+        None,
+    )
 
     for row in rows:
         if job.cancel_event.is_set():
@@ -1930,6 +1961,8 @@ def _run_nikto(job: Job) -> None:
             "$SUBDOMAIN$": sub,
             "$OUTPUT$": out,
         })
+        if ua_header:
+            cmd += ["-useragent", ua_header]
         with gate:
             job.log(f"[nikto] scanning {sub}", "nikto")
             run_proc(cmd, job, "nikto", timeout=600)
@@ -2345,6 +2378,9 @@ def _ingest_httpx_jsonl(domain: str, path: str) -> int:
             except json.JSONDecodeError:
                 continue
             url = e.get("url") or e.get("input") or ""
+            prog = _active_program()
+            if prog is not None and (not url or not scope_guard.check(url, prog).get("allowed")):
+                continue
             host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0].lower()
             if not host or not (host == domain or host.endswith("." + domain)):
                 continue
@@ -2399,14 +2435,18 @@ def _ingest_asset_file(domain: str, path: str, kind: str, source: str = "",
     before = db.total_changes
     rows: List[Tuple[str, str, str, str]] = []
     seen = 0
+    prog = _active_program()
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             v = line.strip()
             if not v or v.startswith("#"):
                 continue
             # url/js assets must look like URLs; params are bare names/keys.
-            if kind in ("url", "js") and "://" not in v:
-                continue
+            if kind in ("url", "js"):
+                if "://" not in v:
+                    continue
+                if prog is not None and not scope_guard.check(v, prog).get("allowed"):
+                    continue
             rows.append((domain, kind, v[:2048], source))
             seen += 1
             if seen >= cap:

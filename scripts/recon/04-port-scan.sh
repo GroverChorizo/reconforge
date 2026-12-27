@@ -8,6 +8,7 @@ PHASE="04-port-scan"
 . "$(dirname "$0")/_lib.sh"
 
 require_target
+ensure_scope "$TARGET"
 OUTDIR=$(out_dir "$PHASE")
 NON_CDN="$RECONFORGE_OUTPUT_DIR/$TARGET/$DATESTAMP/03-tls-cdn/non-cdn.txt"
 RESOLVED="$RECONFORGE_OUTPUT_DIR/$TARGET/$DATESTAMP/02-resolve/resolved.txt"

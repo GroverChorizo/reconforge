@@ -33,13 +33,17 @@ import threading
 import time
 import urllib.request
 import urllib.error
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from .base import AttackResult, _result_error
+from .base import (
+    AttackResult, _result_error, check_target_scope,
+    merge_program_headers, safe_urlopen, scoped_program,
+)
 
 
 def _do_request(url: str, method: str, headers: Dict[str, str],
-                body: Any, timeout: int) -> Dict[str, Any]:
+                body: Any, timeout: int,
+                program: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     data = None
     h = dict(headers or {})
     if body is not None and method != "GET":
@@ -50,7 +54,7 @@ def _do_request(url: str, method: str, headers: Dict[str, str],
             data = str(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout, program=program) as resp:
             return {"status": resp.status, "len": len(resp.read())}
     except urllib.error.HTTPError as e:
         return {"status": e.code, "len": 0}
@@ -61,8 +65,12 @@ def _do_request(url: str, method: str, headers: Dict[str, str],
 def run(target: str, opts: Dict[str, Any]) -> AttackResult:
     if not target:
         return _result_error("race", "target URL required")
+    program = opts.get("program")
+    scope_err = check_target_scope(target, program)
+    if scope_err:
+        return _result_error("race", scope_err)
     method  = opts.get("method", "POST")
-    headers = opts.get("headers") or {}
+    headers = merge_program_headers(opts.get("headers"), program)
     body    = opts.get("body")
     n       = int(opts.get("n", 30))
     success_status = int(opts.get("success_status", 200))
@@ -80,7 +88,7 @@ def run(target: str, opts: Dict[str, Any]) -> AttackResult:
         except threading.BrokenBarrierError:
             results[idx] = {"status": -1, "len": 0, "error": "barrier"}
             return
-        results[idx] = _do_request(target, method, headers, body, timeout)
+        results[idx] = _do_request(target, method, headers, body, timeout, program=program)
         results[idx]["t"] = time.time()
 
     threads = [threading.Thread(target=_worker, args=(i,), daemon=True,

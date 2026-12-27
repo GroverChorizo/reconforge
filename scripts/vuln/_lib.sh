@@ -6,11 +6,23 @@
 
 set -o pipefail
 
+RECONFORGE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
 : "${RECONFORGE_OUTPUT_DIR:=$HOME/Documents/ResearchVault/03-Research/Recon}"
 : "${THREADS:=10}"
 : "${RATE_LIMIT_RPS:=50}"
 : "${DATESTAMP:=$(date +%Y-%m-%d-%H%M)}"
 : "${SCOPE_FILE:=}"
+
+_rf_python() {
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python3"
+    elif command -v python >/dev/null 2>&1; then
+        echo "python"
+    else
+        echo ""
+    fi
+}
 
 log() {
     local level="$1"; shift
@@ -34,19 +46,55 @@ ensure_scope() {
         log ERR "no SCOPE_FILE set (or file missing) — refusing to touch $target"
         exit 3
     fi
-    if python3 -c "import scope_guard" 2>/dev/null; then
-        if python3 -c "
-import json, sys, scope_guard
-prog = json.load(open(sys.argv[1]))
-r = scope_guard.check(sys.argv[2], prog)
-sys.exit(0 if r.get('allowed') else 1)
-" "$SCOPE_FILE" "$target" 2>/dev/null; then
+    local py
+    py="$(_rf_python)"
+    if [ -n "$py" ] && [ -f "$RECONFORGE_ROOT/scope_guard.py" ]; then
+        if "$py" "$RECONFORGE_ROOT/scope_guard.py" check "$target" --program "$SCOPE_FILE" >/dev/null 2>&1; then
             log INFO "scope: $target IN-SCOPE"
+            return 0
         else
             log ERR "scope: $target OUT-OF-SCOPE — refusing"
             exit 3
         fi
+    else
+        log ERR "no scope checker available (python3/scope_guard.py missing) — failing closed"
+        exit 3
     fi
+}
+
+filter_scope_file() {
+    local src="$1" dst="$2"
+    if [ -z "$SCOPE_FILE" ] || [ ! -f "$SCOPE_FILE" ]; then
+        log ERR "filter_scope_file: SCOPE_FILE missing — refusing"
+        exit 3
+    fi
+    local py
+    py="$(_rf_python)"
+    if [ -z "$py" ] || [ ! -f "$RECONFORGE_ROOT/scope_guard.py" ]; then
+        log ERR "filter_scope_file: python3/scope_guard.py missing — failing closed"
+        exit 3
+    fi
+    [ ! -f "$src" ] && { : > "$dst"; return 0; }
+    local tmp="${dst}.scope_tmp"
+    "$py" "$RECONFORGE_ROOT/scope_guard.py" filter --program "$SCOPE_FILE" < "$src" > "$tmp" || {
+        rm -f "$tmp"
+        exit 3
+    }
+    mv "$tmp" "$dst"
+}
+
+program_header_args() {
+    local -n _out_arr="$1"
+    _out_arr=()
+    [ -z "$SCOPE_FILE" ] || [ ! -f "$SCOPE_FILE" ] && return 0
+    local py
+    py="$(_rf_python)"
+    [ -z "$py" ] || [ ! -f "$RECONFORGE_ROOT/scope_guard.py" ] && return 0
+    local line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [ -n "$line" ] && _out_arr+=(-H "$line")
+    done < <("$py" "$RECONFORGE_ROOT/scope_guard.py" headers --program "$SCOPE_FILE" 2>/dev/null || true)
 }
 
 out_dir() {

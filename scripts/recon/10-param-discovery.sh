@@ -5,6 +5,7 @@ PHASE="10-param-discovery"
 . "$(dirname "$0")/_lib.sh"
 
 require_target
+ensure_scope "$TARGET"
 OUTDIR=$(out_dir "$PHASE")
 ALIVE="$RECONFORGE_OUTPUT_DIR/$TARGET/$DATESTAMP/05-http-probe/alive.txt"
 

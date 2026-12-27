@@ -64,6 +64,33 @@ def platform_headers(platform: str, handle: str) -> Dict[str, str]:
     return {}
 
 
+def program_headers_for(program: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Return all outbound identity/custom headers for a program dict.
+
+    Merges platform-mandated headers (``platform_headers``) with any custom
+    ``program["headers"]`` (either ``{name: value}`` or ``["Name: Value"]``).
+    """
+    if not program or not isinstance(program, dict):
+        return {}
+    out: Dict[str, str] = {}
+    raw_custom = program.get("headers")
+    if isinstance(raw_custom, dict):
+        for k, v in raw_custom.items():
+            if k and v is not None:
+                out[str(k).strip()] = str(v).strip()
+    elif isinstance(raw_custom, list):
+        for item in raw_custom:
+            if isinstance(item, str) and ":" in item:
+                k, v = item.split(":", 1)
+                if k.strip():
+                    out[k.strip()] = v.strip()
+    out.update(platform_headers(
+        (program.get("platform") or ""),
+        (program.get("platform_handle") or ""),
+    ))
+    return out
+
+
 # ── entry-type constants ───────────────────────────────────────────
 _DOMAIN_TYPES   = {"domain", "host", "url"}
 _WILDCARD_TYPES = {"wildcard"}
@@ -92,15 +119,29 @@ def _looks_like_cidr(s: str) -> bool:
 
 
 def _normalize_host(target: str) -> str:
-    """Strip scheme, port, trailing dot, lowercase. Leaves IPs intact."""
+    """Strip scheme, userinfo, path/query/fragment, port, trailing dot, lowercase.
+
+    Leaves bare IPs and CIDR strings intact.
+    """
     t = target.strip().lower()
     if "://" in t:
         parsed = urlparse(t)
         t = parsed.hostname or t
-    # strip port for hostnames and IPv4 (IPv6 uses brackets, urlparse handled it)
-    if t.count(":") == 1 and not t.startswith("["):
-        head = t.split(":")[0]
-        if head and (head[-1].isalpha() or _looks_like_ip(head)):
+    else:
+        # Strip path/query/fragment unless it is a CIDR range (e.g. 203.0.113.0/24).
+        if not _looks_like_cidr(t):
+            for sep in ("/", "?", "#"):
+                if sep in t:
+                    t = t.split(sep, 1)[0]
+        # Strip userinfo (e.g. user@host).
+        if "@" in t:
+            t = t.rsplit("@", 1)[-1]
+    # Strip :port for hostnames and IPv4 (IPv6 uses brackets; urlparse handles it).
+    if t.startswith("[") and "]" in t:
+        t = t[1:t.index("]")]
+    elif t.count(":") == 1:
+        head, tail = t.split(":", 1)
+        if head and tail.isdigit():
             t = head
     return t.rstrip(".")
 
@@ -133,7 +174,7 @@ def _entry_tier(entry: Any, default: int = 2) -> int:
 
 # ── matchers ───────────────────────────────────────────────────────
 def _match_domain(host: str, value: str) -> bool:
-    return host == value.lower().rstrip(".")
+    return host == _normalize_host(value)
 
 
 def _match_wildcard(host: str, pattern: str) -> bool:
@@ -142,7 +183,7 @@ def _match_wildcard(host: str, pattern: str) -> bool:
     Per CLAUDE.md: wildcard scope does NOT include the apex unless it's
     also listed explicitly.
     """
-    pat = pattern.lower().rstrip(".")
+    pat = _normalize_host(pattern)
     if not pat.startswith("*."):
         return False
     base = pat[2:]
@@ -206,8 +247,7 @@ def check(target: str, program: Dict[str, Any]) -> Dict[str, Any]:
       3. Otherwise reject.
     """
     platform = (program.get("platform") or "").lower()
-    handle   = program.get("platform_handle", "")
-    headers  = platform_headers(platform, handle)
+    headers  = program_headers_for(program)
 
     raw = (target or "").strip()
     if not raw:
@@ -246,6 +286,14 @@ def check(target: str, program: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ── bulk filter ──────────────────────────────────────────────────
+def filter_in_scope(targets: List[str], program: Optional[Dict[str, Any]]) -> List[str]:
+    """Return only targets allowed by ``program`` scope (fail closed if empty)."""
+    if not program or not program.get("in_scope"):
+        return []
+    return [t for t in targets if t and check(t, program).get("allowed")]
+
+
 # ── program loader ────────────────────────────────────────────────
 def load_program(path: Union[str, Path]) -> Dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -263,12 +311,30 @@ def _cli(argv: Optional[List[str]] = None) -> int:
     pc.add_argument("target")
     pc.add_argument("--program", required=True, help="Path to scope JSON.")
 
+    pf = sub.add_parser("filter", help="Filter newline-delimited targets from stdin.")
+    pf.add_argument("--program", required=True, help="Path to scope JSON.")
+
+    ph = sub.add_parser("headers", help="Emit 'Name: Value' header lines for a program.")
+    ph.add_argument("--program", required=True, help="Path to scope JSON.")
+
     args = p.parse_args(argv)
     if args.cmd == "check":
         prog = load_program(args.program)
         result = check(args.target, prog)
         print(json.dumps(result, indent=2, default=str))
         return 0 if result["allowed"] else 1
+    if args.cmd == "filter":
+        prog = load_program(args.program)
+        for line in sys.stdin:
+            item = line.strip()
+            if item and check(item, prog).get("allowed"):
+                print(item)
+        return 0
+    if args.cmd == "headers":
+        prog = load_program(args.program)
+        for k, v in program_headers_for(prog).items():
+            print(f"{k}: {v}")
+        return 0
     return 2
 
 

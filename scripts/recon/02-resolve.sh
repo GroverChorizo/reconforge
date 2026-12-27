@@ -8,6 +8,7 @@ PHASE="02-resolve"
 . "$(dirname "$0")/_lib.sh"
 
 require_target
+ensure_scope "$TARGET"
 OUTDIR=$(out_dir "$PHASE")
 SUBS="${SUBS:-$RECONFORGE_OUTPUT_DIR/$TARGET/$DATESTAMP/01-passive-enum/subs.txt}"
 RESOLVED="$OUTDIR/resolved.txt"
