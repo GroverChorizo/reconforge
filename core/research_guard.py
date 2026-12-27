@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterable, Optional
 
 
 # ── vocabularies ──────────────────────────────────────────────────
@@ -91,6 +91,33 @@ _UNSAFE_CMD_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
     ("public_callback_infra", re.compile(
         r"\b(ngrok|--public|0\.0\.0\.0:\d+.*\b(c2|beacon|implant)\b)|"
         r"\bexpose\b.*\b(listener|c2|callback)\b", re.I)),
+)
+
+# Broader signatures from the research-tool registry. Checked after the
+# specific patterns above so those keep their more precise reason keys.
+_UNSAFE_CMD_PATTERNS += tuple(
+    ("unsafe_template", re.compile(pattern, re.I))
+    for pattern in (
+        r"\bmsfvenom\b",
+        r"\bmeterpreter\b",
+        r"\bexploit/multi/handler\b",
+        r"\bmulti/handler\b",
+        r"\bnc\s+-[^\s]*l[^\s]*\b",
+        r"\bnc\s+.*\s-l\b",
+        r"\bncat\s+-[^\s]*l[^\s]*\b",
+        r"\bncat\s+.*\s-l\b",
+        r"\bsocat\b.*\b(listen|fork)\b",
+        r"\blisten(?:er)?\b.*\b(0\.0\.0\.0|::|tcp|http)\b",
+        r"\breverse[-_\s]?shell\b",
+        r"\bbind[-_\s]?shell\b",
+        r"\bshellcode\b",
+        r"\b(payload|implant)\b.*\b(generate|build|compile|create|emit)\b",
+        r"\b(generate|build|compile|create|emit)\b.*\b(payload|implant)\b",
+        r"\b(c2|command[-_\s]?and[-_\s]?control)\b.*\b(server|listener|callback)\b",
+        r"\b(server|listener|callback)\b.*\b(c2|command[-_\s]?and[-_\s]?control)\b",
+        r"\b(persistence|autorun|run\s+key|schtasks|crontab)\b",
+        r"\bcredential[-_\s]?(dump|theft|steal|harvest)\b",
+    )
 )
 
 
@@ -215,3 +242,51 @@ class ResearchGuardError(RuntimeError):
         self.ctx = ctx
         super().__init__(f"[research_guard] {reason}: {detail} "
                          f"(tool={ctx.tool_id}, op={ctx.operation_type})")
+
+
+# ── registry-facing API (tools.research_tools) ────────────────────
+# Thin wrappers over evaluate() so there is a single set of rules.
+@dataclass(frozen=True)
+class ResearchGuardDecision:
+    allowed: bool
+    reason: str
+    operation_type: str = ""
+    network_policy: str = ""
+
+
+def validate_operation(
+    *,
+    operation_type: str,
+    network_policy: str,
+    command_template: str = "",
+    tool_id: str = "",
+) -> ResearchGuardDecision:
+    """Validate a research tool's declared metadata and command template.
+
+    No ScopeGuard verdict is available here, so ``scoped_live_probe`` is
+    always refused; live operations must go through :func:`evaluate`.
+    """
+    op = (operation_type or "").strip()
+    net = (network_policy or "").strip()
+    if not op or not net:
+        return ResearchGuardDecision(
+            False, f"{tool_id or 'tool'} missing research safety metadata", op, net)
+    decision = evaluate(OperationContext(
+        workflow_id="", tool_id=tool_id, operation_type=op,
+        network_policy=net, command_template=command_template or ""))
+    return ResearchGuardDecision(
+        decision.allowed, f"{decision.reason}: {decision.detail}", op, net)
+
+
+def validate_tool_spec(spec: object) -> ResearchGuardDecision:
+    """Validate a registry ToolSpec-like object with research metadata."""
+    return validate_operation(
+        operation_type=getattr(spec, "operation_type", ""),
+        network_policy=getattr(spec, "network_policy", ""),
+        command_template=getattr(spec, "cmd_template", "") or "",
+        tool_id=getattr(spec, "name", ""),
+    )
+
+
+def validate_tool_specs(specs: Iterable[object]) -> list[ResearchGuardDecision]:
+    return [validate_tool_spec(spec) for spec in specs]
